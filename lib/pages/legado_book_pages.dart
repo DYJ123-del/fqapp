@@ -1008,11 +1008,31 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       _error = null;
     });
     try {
-      final info = await LegadoBookService.instance.bookInfo(
-        widget.source,
-        _book,
-      );
-      final ch = await LegadoBookService.instance.toc(widget.source, info);
+      // 直读提速：书架直读且已记住过目录地址时，直接按持久化的 tocUrl 拉
+      // 目录（省掉 bookInfo 一次网络往返）；抛错**或解析出空目录**（tocUrl
+      // 过期失效的典型表现：请求成功但抓不到列表）都回落到完整 详情→目录。
+      var info = _book;
+      List<LegadoChapterItem> ch;
+      final directToc = widget.autoOpenReader &&
+          _autoOpenArmed &&
+          _book.tocUrl.isNotEmpty;
+      if (directToc) {
+        List<LegadoChapterItem>? fast;
+        try {
+          fast = await LegadoBookService.instance.toc(widget.source, info);
+        } catch (_) {
+          fast = null;
+        }
+        if (fast != null && fast.isNotEmpty) {
+          ch = fast;
+        } else {
+          info = await LegadoBookService.instance.bookInfo(widget.source, _book);
+          ch = await LegadoBookService.instance.toc(widget.source, info);
+        }
+      } else {
+        info = await LegadoBookService.instance.bookInfo(widget.source, _book);
+        ch = await LegadoBookService.instance.toc(widget.source, info);
+      }
       await LegadoReaderBridge.rememberBook(widget.source, info);
       Map<String, dynamic>? saved;
       try {
@@ -1020,19 +1040,28 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       } catch (_) {
         // 历史读不到时按新书处理，不阻塞详情与阅读。
       }
+      final shouldAutoOpen =
+          widget.autoOpenReader && _autoOpenArmed && ch.isNotEmpty;
       if (!mounted) return;
       setState(() {
         _book = info;
         _chapters = ch;
         _resumeIndex = LegadoReaderBridge.resumeChapterIndex(saved, ch);
         _inShelf = LegadoReaderBridge.isInShelf(widget.source, info);
-        _loading = false;
+        // 直读路径保持加载态，不把详情/目录 UI 渲染出来（否则会一闪而过
+        // 再跳阅读器）；进阅读器后本页被 replace。
+        _loading = shouldAutoOpen;
       });
-      // 书架「点书直达阅读器」：目录就绪后按上次进度直接进阅读器（replace
-      // 顶掉详情页，返回回到书架）。只触发一次，从阅读器回来留在详情页。
-      if (widget.autoOpenReader && _autoOpenArmed && ch.isNotEmpty) {
+      if (shouldAutoOpen) {
         _autoOpenArmed = false;
         await _openChapter(_resumeIndex ?? 0, replace: true);
+        // replace 后本页通常已销毁；异常/返回时回落展示完整详情。
+        if (mounted) {
+          setState(() {
+            _loading = false;
+            _inShelf = LegadoReaderBridge.isInShelf(widget.source, _book);
+          });
+        }
       }
     } catch (e) {
       if (!mounted) return;
@@ -1080,7 +1109,21 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     return Scaffold(
       appBar: AppBar(title: Text(_book.name)),
       body: _loading
-          ? const Center(child: CircularProgressIndicator())
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const CircularProgressIndicator(),
+                  const SizedBox(height: 16),
+                  Text(
+                    widget.autoOpenReader && _autoOpenArmed
+                        ? '正在打开「${_book.name}」…'
+                        : '加载中…',
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                ],
+              ),
+            )
           : _error != null && _chapters.isEmpty
           ? Center(
               child: Padding(
