@@ -43,6 +43,9 @@ class ClassicSearchContentToolbar extends StatelessWidget {
   };
 
   final bool shuqi;
+
+  /// 「不提供评分」的来源说明文案；缺省为书旗措辞，聚合等其它来源可自定义。
+  final String ratingUnavailableLabel;
   final bool filtersEnabled;
   final double minimumScore;
   final ValueChanged<double> onMinimumScore;
@@ -60,6 +63,7 @@ class ClassicSearchContentToolbar extends StatelessWidget {
   const ClassicSearchContentToolbar({
     super.key,
     required this.shuqi,
+    this.ratingUnavailableLabel = '书旗来源暂不提供评分',
     required this.filtersEnabled,
     required this.minimumScore,
     required this.onMinimumScore,
@@ -108,7 +112,7 @@ class ClassicSearchContentToolbar extends StatelessWidget {
                 if (shuqi)
                   Expanded(
                     child: Text(
-                      '书旗来源暂不提供评分',
+                      ratingUnavailableLabel,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(

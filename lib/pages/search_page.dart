@@ -205,9 +205,8 @@ class SearchPage extends StatefulWidget {
   /// 书旗搜索。留空走后端；注入后视为离线，与 [searchLoader] 同一约定。
   final ShuqiSearchLoader? shuqiSearchLoader;
 
-  /// 书源聚合搜索（书旗 + Legado 书源 + 插件书源）。默认搜索时与番茄官方
-  /// 搜索并行执行，结果作为「书源结果」区块附在官方结果下方，一次搜索
-  /// 覆盖全部来源。留空走内置 [AggregatedNovelSearchService]。
+  /// 书源聚合搜索（书旗 + Legado 书源 + 插件书源），「聚合」页签专用。
+  /// 留空走内置 [AggregatedNovelSearchService]。
   final BookSourceSearchLoader? bookSourceSearchLoader;
 
   const SearchPage({
@@ -337,7 +336,7 @@ class _SearchPageState extends State<SearchPage> {
   bool _searchFocusWasActive = false;
   TextEditingValue? _pendingFocusValue;
 
-  /// 书源聚合搜索（书旗 + Legado + 插件）与番茄官方搜索并行：
+  /// 聚合页签的书源搜索（书旗 + Legado + 插件）状态：
   /// 结果属于 [_bookSourceQuery] 那次查询，代次防串台。
   final AggregatedNovelSearchService _bookSourceService =
       AggregatedNovelSearchService();
@@ -1021,8 +1020,12 @@ class _SearchPageState extends State<SearchPage> {
     if (target == _source) return;
     final previous = _source;
     setState(() {
-      if (target != ClassicSearchSource.fanqie) {
+      if (previous == ClassicSearchSource.fanqie) {
+        // 只在真正离开番茄时记住分类；aggregate→shuqi 这类非番茄间的
+        // 跳转不覆盖（进入非番茄时 _tabIndex 已被置 0，再存会把记忆洗掉）。
         _fanqieTab = _tabIndex;
+      }
+      if (target != ClassicSearchSource.fanqie) {
         _filtersExpanded = false;
       }
       _source = target;
@@ -2241,6 +2244,9 @@ class _SearchPageState extends State<SearchPage> {
 
   Widget _classicToolbar(BuildContext context) => ClassicSearchContentToolbar(
     shuqi: _source != ClassicSearchSource.fanqie,
+    ratingUnavailableLabel: _source == ClassicSearchSource.aggregate
+        ? '聚合来源暂不提供评分'
+        : '书旗来源暂不提供评分',
     filtersEnabled: _filtersEnabled,
     minimumScore: _minimumScore,
     onMinimumScore: _selectMinimumScore,
@@ -2533,7 +2539,7 @@ class _SearchPageState extends State<SearchPage> {
     );
   }
 
-  /// 书源混合搜索区块头：来源数 / 成书数 / 搜索中指示，失败来源折一行提示。
+  /// 聚合结果区头部：来源数 / 成书数 / 搜索中指示，失败来源折一行提示。
   Widget _bookSourceSectionHeader(BuildContext context) {
     final theme = Theme.of(context);
     final muted = theme.textTheme.bodySmall?.copyWith(

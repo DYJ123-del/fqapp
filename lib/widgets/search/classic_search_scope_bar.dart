@@ -11,8 +11,8 @@ import 'classic_search_source_switch.dart';
 /// 这是固定顶栏的第二层（第一层是 AppBar 里合体的书源 + 搜索框）。频道签
 /// 采用与经典首页一致的纯文字 + 底部短指示条样式，去掉未选中态的灰底胶囊，
 /// 避免与下方的搜索历史胶囊视觉堆叠；尾缘 20dp 渐隐后接一根 1×16 竖线，
-/// 再往右是固定的「番茄 | 书旗」两段切换，底缘以发丝线与内容区分层。
-/// 选中书旗时频道签降到 0.38 透明度并停止响应点击，退出书旗只能点「番茄」。
+/// 再往右是固定的「番茄 | 书旗 | 聚合」三段切换，底缘以发丝线与内容区分层。
+/// 选中书旗/聚合时频道签降到 0.38 透明度并停止响应点击，退出只能点「番茄」。
 class ClassicSearchScopeBar extends StatelessWidget {
   static const double fadeWidth = 20;
   static const double indicatorWidth = 16;

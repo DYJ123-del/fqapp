@@ -232,4 +232,47 @@ void main() {
     expect(bookSourceCalls, 0, reason: 'ID 直查是限定搜索，不应触发书源聚合');
     expect(find.text('书源搜索结果'), findsNothing);
   });
+
+  testWidgets('番茄分类页签在多跳来源切换后保持记忆', (tester) async {
+    final tabTypes = <int>[];
+    await tester.pumpWidget(
+      host(
+        style: AppThemeStyle.classic,
+        page: SearchPage(
+          searchLoader: (query, {required int tabType, required int offset}) async {
+            tabTypes.add(tabType);
+            return [SearchTab(title: '综合', items: [item('n1', '番茄结果')], hasMore: false)];
+          },
+          bookSourceSearchLoader: (query, {cancellation}) async =>
+              const AggregatedNovelSearchResponse(entries: [], failures: []),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 先搜一次（综合 tabType=1），再切到「小说」分类触发请求（tabType=3）。
+    await tester.enterText(find.byType(TextField), '第一个词');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(tabTypes.last, 1);
+
+    await tester.tap(find.text('小说'));
+    await tester.pumpAndSettle();
+    expect(tabTypes.last, 3, reason: '「小说」分类 tabType=3');
+
+    await tester.tap(find.byKey(const Key('search-source-aggregate')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('search-shuqi-source')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('search-source-fanqie')));
+    await tester.pumpAndSettle();
+
+    // 切回番茄后不重新发请求（分类已有结果）；清输入重新搜，请求应仍是
+    // 「小说」的 tabType=3，而不是被洗回综合=1。
+    await tester.enterText(find.byType(TextField), '另一个词');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+
+    expect(tabTypes.last, 3, reason: '多跳来源切换后番茄分类记忆应保持（小说=3）');
+  });
 }
