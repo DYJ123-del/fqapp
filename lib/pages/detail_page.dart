@@ -2946,7 +2946,7 @@ Future<void> openBookDetail(
     return;
   }
   if (LegadoReaderBridge.isLegadoItem(item)) {
-    await LegadoReaderBridge.openFromShelfOrHistory(context, item);
+    await LegadoReaderBridge.openFromShelfOrHistory(context, item, entry: entry);
     return;
   }
   // 书旗条目走自己的详情页：它的 bookId 是另一套命名空间，番茄的 DetailPage

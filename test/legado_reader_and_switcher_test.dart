@@ -12,6 +12,7 @@ import 'package:fqapp/widgets/book_source_switcher.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  _resumeChapterIndexTests();
 
   const searchOnlyLegado = LegadoBookSource(
     bookSourceUrl: 'https://search-only.example.test',
@@ -102,4 +103,53 @@ void main() {
       expect(find.text('切回默认书源'), findsOneWidget);
     },
   );
+}
+
+void _resumeChapterIndexTests() {
+  final chapters = [
+    for (var i = 1; i <= 5; i++)
+      LegadoChapterItem(index: i, title: '第$i章', url: 'https://example.test/c$i'),
+  ];
+
+  test('resumeChapterIndex 按 chapterId 优先恢复章节下标', () {
+    final history = {
+      'kind': 'book',
+      'chapterId': chapters[2].chapterId,
+      'episode': 99, // 目录重排后旧下标失真，chapterId 仍应胜出
+    };
+    expect(LegadoReaderBridge.resumeChapterIndex(history, chapters), 2);
+  });
+
+  test('resumeChapterIndex chapterId 失配时退回 episode 下标', () {
+    final history = {'kind': 'book', 'chapterId': 'gone', 'episode': 1};
+    expect(LegadoReaderBridge.resumeChapterIndex(history, chapters), 1);
+  });
+
+  test('resumeChapterIndex 越界/缺字段/跨类型都归为新书', () {
+    expect(
+      LegadoReaderBridge.resumeChapterIndex(
+        {'kind': 'book', 'episode': 5},
+        chapters,
+      ),
+      isNull,
+    );
+    expect(
+      LegadoReaderBridge.resumeChapterIndex(
+        {'kind': 'book', 'episode': -1},
+        chapters,
+      ),
+      isNull,
+    );
+    expect(LegadoReaderBridge.resumeChapterIndex(null, chapters), isNull);
+    expect(
+      LegadoReaderBridge.resumeChapterIndex(
+        {'kind': 'video', 'episode': 2},
+        chapters,
+      ),
+      isNull,
+    );
+    expect(LegadoReaderBridge.resumeChapterIndex({'kind': 'book'}, chapters),
+        isNull);
+    expect(LegadoReaderBridge.resumeChapterIndex({'kind': 'book'}, []), isNull);
+  });
 }

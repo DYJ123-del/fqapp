@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/legado_book_source.dart';
 import '../models/media_item.dart';
 import '../services/legado_book_service.dart';
+import '../services/library_store.dart';
 import '../services/legado_reader_bridge.dart';
 import '../services/legado_source_store.dart';
 import '../services/legado_webview_client.dart';
@@ -966,10 +967,15 @@ class LegadoBookDetailPage extends StatefulWidget {
     super.key,
     required this.source,
     required this.book,
+    this.autoOpenReader = false,
   });
 
   final LegadoBookSource source;
   final LegadoBookItem book;
+
+  /// 目录与上次进度加载完成后自动进阅读器（书架「点书直达阅读器」偏好，
+  /// 与番茄详情页同一语义）。加载失败仍停在详情页展示错误与重试。
+  final bool autoOpenReader;
 
   @override
   State<LegadoBookDetailPage> createState() => _LegadoBookDetailPageState();
@@ -981,6 +987,12 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
   bool _loading = true;
   bool _inShelf = false;
   String? _error;
+
+  /// 上次读到的章节下标（无记录为 null，新书从头读）。
+  int? _resumeIndex;
+
+  /// 自动进阅读器只触发一次：从阅读器返回详情页后不再次跳转。
+  bool _autoOpenArmed = true;
 
   @override
   void initState() {
@@ -1002,13 +1014,26 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
       );
       final ch = await LegadoBookService.instance.toc(widget.source, info);
       await LegadoReaderBridge.rememberBook(widget.source, info);
+      Map<String, dynamic>? saved;
+      try {
+        saved = await LibraryStore.instance.historyEntry(info.scopedBookId);
+      } catch (_) {
+        // 历史读不到时按新书处理，不阻塞详情与阅读。
+      }
       if (!mounted) return;
       setState(() {
         _book = info;
         _chapters = ch;
+        _resumeIndex = LegadoReaderBridge.resumeChapterIndex(saved, ch);
         _inShelf = LegadoReaderBridge.isInShelf(widget.source, info);
         _loading = false;
       });
+      // 书架「点书直达阅读器」：目录就绪后按上次进度直接进阅读器（replace
+      // 顶掉详情页，返回回到书架）。只触发一次，从阅读器回来留在详情页。
+      if (widget.autoOpenReader && _autoOpenArmed && ch.isNotEmpty) {
+        _autoOpenArmed = false;
+        await _openChapter(_resumeIndex ?? 0, replace: true);
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -1027,16 +1052,24 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
     ).showSnackBar(SnackBar(content: Text(added ? '已加入书架（支持离线重开）' : '已移出书架')));
   }
 
-  Future<void> _openChapter(int index) async {
+  Future<void> _openChapter(int index, {bool replace = false}) async {
     await LegadoReaderBridge.openInMainReader(
       context,
       source: widget.source,
       book: _book,
       chapters: _chapters,
       startIndex: index,
+      replace: replace,
     );
     if (mounted) {
+      // 阅读器可能已推进进度：返回详情页时同步「在读」章节与书架状态。
+      Map<String, dynamic>? saved;
+      try {
+        saved = await LibraryStore.instance.historyEntry(_book.scopedBookId);
+      } catch (_) {}
+      if (!mounted) return;
       setState(() {
+        _resumeIndex = LegadoReaderBridge.resumeChapterIndex(saved, _chapters);
         _inShelf = LegadoReaderBridge.isInShelf(widget.source, _book);
       });
     }
@@ -1101,9 +1134,16 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                         children: [
                           if (_chapters.isNotEmpty)
                             FilledButton.icon(
-                              onPressed: () => _openChapter(0),
+                              onPressed: () =>
+                                  _openChapter(_resumeIndex ?? 0),
                               icon: const Icon(Icons.menu_book),
-                              label: const Text('开始阅读'),
+                              label: Text(
+                                _resumeIndex == null
+                                    ? '开始阅读'
+                                    : '继续阅读 · ${_chapters[_resumeIndex!].title}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           OutlinedButton.icon(
                             onPressed: _toggleShelf,
@@ -1123,13 +1163,31 @@ class _LegadoBookDetailPageState extends State<LegadoBookDetailPage> {
                     itemCount: _chapters.length,
                     itemBuilder: (_, i) {
                       final ch = _chapters[i];
+                      final current = i == _resumeIndex;
                       return ListTile(
                         dense: true,
                         title: Text(
                           ch.title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
+                          style: current
+                              ? TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .primary,
+                                )
+                              : null,
                         ),
+                        trailing: current
+                            ? Text(
+                                '在读',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Theme.of(context).colorScheme.primary,
+                                ),
+                              )
+                            : null,
                         onTap: () => _openChapter(i),
                       );
                     },

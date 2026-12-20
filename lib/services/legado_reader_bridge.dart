@@ -7,6 +7,7 @@ import '../models/legado_book_source.dart';
 import '../models/media_item.dart';
 import '../pages/legado_book_pages.dart';
 import '../pages/reader_page.dart';
+import '../services/book_open_preferences.dart';
 import 'legado_book_service.dart';
 import 'legado_source_store.dart';
 import 'shelf_store.dart';
@@ -120,6 +121,7 @@ class LegadoReaderBridge {
     required LegadoBookItem book,
     required List<LegadoChapterItem> chapters,
     int startIndex = 0,
+    bool replace = false,
   }) async {
     await rememberBook(source, book);
 
@@ -138,9 +140,10 @@ class LegadoReaderBridge {
         : startIndex.clamp(0, readerChapters.length - 1);
 
     if (!context.mounted) return;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => ReaderPage(
+    // 直读入口（书架点书）用 replace：阅读器返回时回到书架，而不是夹一层
+    // 详情页；目录/详情页里点章节仍用 push，返回留在详情页。
+    final page = MaterialPageRoute<void>(
+      builder: (_) => ReaderPage(
           bookId: book.scopedBookId,
           title: book.name,
           cover: book.coverUrl,
@@ -165,15 +168,22 @@ class LegadoReaderBridge {
             return loaded.rawText;
           },
         ),
-      ),
     );
+    await (replace
+        ? Navigator.of(context).pushReplacement<void, void>(page)
+        : Navigator.of(context).push(page));
   }
 
   /// Open a Legado book tapped from Bookshelf or Reading History.
+  ///
+  /// [entry] decides whether the「点书直达阅读器」preference applies:
+  /// 书架/历史入口默认直达（详情页加载完按上次进度自动进阅读器），发现
+  /// 入口停在详情页（先看简介再决定），与番茄条目同一套分层。
   static Future<bool> openFromShelfOrHistory(
     BuildContext context,
-    MediaItem item,
-  ) async {
+    MediaItem item, {
+    BookOpenEntry entry = BookOpenEntry.discover,
+  }) async {
     if (!isLegadoItem(item)) return false;
     await LegadoSourceStore.instance.init();
     final remembered = await loadRememberedBook(item.id);
@@ -197,12 +207,40 @@ class LegadoReaderBridge {
       );
       return true;
     }
+    final preferences = BookOpenPreferences.instance;
+    await preferences.load();
+    if (!context.mounted) return true;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => LegadoBookDetailPage(source: source, book: remembered),
+        builder: (_) => LegadoBookDetailPage(
+          source: source,
+          book: remembered,
+          autoOpenReader: preferences.directReaderFor(entry),
+        ),
       ),
     );
     return true;
+  }
+
+  /// 从阅读历史记录里恢复章节下标。优先按 `chapterId`（章节 id 稳定，目录
+  /// 重排/增删后仍能对上），缺失再退到 `episode` 下标；都无效返回 null
+  /// （新书从头开始读）。
+  static int? resumeChapterIndex(
+    Map<String, dynamic>? history,
+    List<LegadoChapterItem> chapters,
+  ) {
+    if (history == null || chapters.isEmpty) return null;
+    if (history['kind'] != null && history['kind'] != 'book') return null;
+    final chapterId = history['chapterId'];
+    if (chapterId is String && chapterId.isNotEmpty) {
+      final index = chapters.indexWhere((c) => c.chapterId == chapterId);
+      if (index >= 0) return index;
+    }
+    final episode = history['episode'];
+    if (episode is int && episode >= 0 && episode < chapters.length) {
+      return episode;
+    }
+    return null;
   }
 
   static bool isInShelf(LegadoBookSource source, LegadoBookItem book) =>
