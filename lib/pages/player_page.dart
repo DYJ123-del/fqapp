@@ -1,5 +1,6 @@
 import '../widgets/tablet_layout.dart';
-import '../services/drama_feature_preferences.dart';
+import '../services/drama_feature_preferences.dart';import '../services/shelf_store.dart';
+
 import '../services/desktop_platform.dart';
 import '../services/audio_floating_routes.dart';
 import '../services/app_log.dart';
@@ -99,6 +100,9 @@ class PlayerPage extends StatefulWidget {
   /// 播放页信息层的 AI 声明行。
   final bool aiGenerated;
 
+  /// 收藏（本地书架）用的卡片，见构造参数说明。
+  final MediaItem? shelfItem;
+
   /// 进页即全屏（并请求横屏）。官方 feed 卡片右侧的横屏钮不是「观看全集」
   /// 的同一条路：它 `transformToLandActivity` → 起独立
   /// `ShortSeriesLandActivity`（`jq3/x.java:4499-4538`，manifest 锁
@@ -129,6 +133,11 @@ class PlayerPage extends StatefulWidget {
     this.danmakuFetcher,
     this.hotCommentsLoader,
     this.shortSeries = false,
+
+    /// 收藏（本地书架）用的卡片：入口手里有完整 [MediaItem] 时传进来最好——
+    /// 收藏记录的 key 取 `seriesId`，集数/分类/封面这些字段也随卡片带进书架；
+    /// 不传就退回用播放页自己的 `bookId/title/cover/kind` 拼一条最小记录。
+    this.shelfItem,
     this.aiGenerated = false,
     this.openFullScreen = false,
     this.downloader,
@@ -279,6 +288,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     PipService.instance.inPictureInPicture.addListener(
       _onPictureInPictureChanged,
     );
+    // 收藏状态跟着本地书架走：详情页/书架页改了，这一颗要立刻跟着变。
+    ShelfStore.instance.listenable.addListener(_onShelfChanged);
     // 小米公平运行内存：KILL 广播到达时刷一次播放进度，避免被杀丢进度。
     _unregisterFairMemoryFlush = FairMemoryService.instance
         .registerFlushHandler(_persistProgress);
@@ -407,12 +418,47 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
     unawaited(_loadPanelPreferences(portrait: portrait));
   }
 
+  /// 收藏（本地书架）的目标记录：入口传了卡片就用它，否则按播放页字段拼一条。
+  ///
+  /// key 取 `seriesId`（短剧从某一集进来也要落到同一部剧），与详情页
+  /// 「加入书架」、短剧页「收藏」频道用的是同一份 [ShelfStore]。
+  MediaItem get _shelfTarget =>
+      widget.shelfItem ??
+      MediaItem(
+        id: widget.bookId,
+        title: widget.title,
+        cover: widget.cover,
+        author: '',
+        badge: '',
+        ep: widget.eps.length > 1 ? '全${widget.eps.length}集' : '',
+        kind: widget.kind,
+        seriesId: widget.bookId,
+      );
+
+  bool get _favorited => ShelfStore.instance.containsItem(_shelfTarget);
+
+  /// 一次点击切换收藏：命中即移出，未命中即加入，落在播放页自己的提示条上。
+  Future<void> _toggleFavorite() async {
+    if (!ShelfStore.instance.isReady) {
+      PlayerToast.show(context, '本地收藏暂不可用，请重试');
+      return;
+    }
+    final added = await ShelfStore.instance.toggle(_shelfTarget);
+    if (!mounted) return;
+    PlayerToast.show(context, added ? '已加入收藏' : '已取消收藏');
+  }
+
+  void _onShelfChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     PipService.instance.inPictureInPicture.removeListener(
       _onPictureInPictureChanged,
     );
+    ShelfStore.instance.listenable.removeListener(_onShelfChanged);
     _unregisterFairMemoryFlush?.call();
     _unregisterFairMemoryFlush = null;
     if (!isWindowsDesktop) {
@@ -1354,6 +1400,12 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
         hotComments: _hotComments,
         onHotCommentTap: widget.shortSeries ? _openHotComment : null,
       ),
+      // 收藏走设备本地书架（短剧页「收藏」频道读同一份记录）。非短剧播放页
+      // 不挂这一颗，避免给电影/电视剧页塞进短剧右栏的行为。
+      favorited: _favorited,
+      onToggleFavorite: widget.shortSeries
+          ? () => unawaited(_toggleFavorite())
+          : null,
       danmaku: PlayerDanmakuChromeBinding(
         entries: _danmaku.entries,
         enabled: _danmakuEnabled,

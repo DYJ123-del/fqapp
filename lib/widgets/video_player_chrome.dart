@@ -147,6 +147,11 @@ class VideoPlayerChrome extends StatefulWidget {
   final int commentCount;
   final VoidCallback? onComments;
 
+  /// 本地收藏（书架）状态与切换：官方右栏第一项是「追剧」，本仓库没有账号
+  /// 侧的追剧接口，收藏落到设备本地书架（短剧页的「收藏」频道读的就是它）。
+  final bool favorited;
+  final VoidCallback? onToggleFavorite;
+
   /// 热评信息行（官方 `InfoPanelHotCommentView`）：列表来自 `hotOf` 的本地筛选，
   /// 为空时整条不出现。
   final List<PlayletComment> hotComments;
@@ -271,6 +276,8 @@ class VideoPlayerChrome extends StatefulWidget {
     this.landscapeLockEnabled = false,
     this.commentCount = 0,
     this.onComments,
+    this.favorited = false,
+    this.onToggleFavorite,
     this.onSeeked,
     this.hotComments = const [],
     this.onHotCommentTap,
@@ -340,6 +347,8 @@ class VideoPlayerChrome extends StatefulWidget {
     PlayerPanelChromeBinding panel = const PlayerPanelChromeBinding(),
     PlayerStyleChromeFlags style = const PlayerStyleChromeFlags(),
     PlayerPipChromeBinding pip = const PlayerPipChromeBinding(),
+    bool favorited = false,
+    VoidCallback? onToggleFavorite,
   }) => VideoPlayerChrome(
     key: key,
     player: player,

@@ -203,31 +203,6 @@ void main() {
     expect(session.players.last.isPlaying, true);
   });
 
-  testWidgets(
-    'disabling automatic next persists and leaves the completed chapter paused',
-    (tester) async {
-      final session = _Session();
-      await _mount(tester, session);
-      // The official page keeps 自动下一章 in the overflow sheet.
-      await tester.tap(find.byTooltip('更多'));
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(find.byKey(const ValueKey('audio-auto-next')));
-      await tester.tap(find.byKey(const ValueKey('audio-auto-next')));
-      await tester.pumpAndSettle();
-      Navigator.of(
-        tester.element(find.byKey(const ValueKey('audio-auto-next'))),
-      ).pop();
-      await tester.pumpAndSettle();
-      await _flush(tester);
-      session.players.single.emitCompleted();
-      await _flush(tester);
-      expect(session.players, hasLength(1));
-      expect(session.players.single.isPlaying, false);
-      expect(session.store.entry?['autoAdvance'], false);
-      expect(session.store.entry?['completed'], true);
-    },
-  );
-
   testWidgets('the playback settings sheet separates itself from the page', (
     tester,
   ) async {

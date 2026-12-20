@@ -69,9 +69,9 @@ import 'ai_reading/settings/ai_settings_page.dart';
 /// Application settings share one category inventory across both layouts.
 /// One-switch gate for the "书源与扩展" entries (书源插件 / Legado 书源 / 核心库).
 ///
-/// Flip to `true` to restore all three entries and remove the experimental
-/// banner without touching any underlying feature code or stored user data.
-const bool kExtensionsEntriesEnabled = false;
+/// 本 fork 直接开放（上游 2026-12-19 暂时关闭以稳定接口，代码与数据迁移
+/// 均已就绪；如遇书源相关问题再对齐上游回关）。
+const bool kExtensionsEntriesEnabled = true;
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});

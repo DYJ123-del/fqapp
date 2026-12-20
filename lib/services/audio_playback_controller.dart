@@ -92,6 +92,26 @@ class _AudioPlaybackController extends ChangeNotifier
   AudioVoice? _restoredLocalVoice;
   AudioExtras _extras = const AudioExtras();
   VoiceDiscoveryState _voiceDiscoveryState = VoiceDiscoveryState.loading;
+
+  /// 「真人讲书」的完整版本目录（同一部作品的所有主播）。
+  ///
+  /// `/tones` 是按**当前书**返回的：切到某个主播的 abook 之后，`audio_tones`
+  /// 只剩它自己一条，声音设置面板于是只显示正在听的这一版，其他主播根本点
+  /// 不到。切版本之前把来源书的完整列表记下来，之后每次读数都并进这份目录。
+  List<AudioTone> _narratorCatalog = const [];
+
+  /// [_narratorCatalog] 采自哪本书（判断要不要向关联原著再要一份）。
+  String? _narratorCatalogBookId;
+  bool _narratorCatalogLoading = false;
+
+  /// 本书设置阶段发起的那次 /tones 请求（[_prepareSettings] 里赋值）。
+  /// 起播时的默认音色决策复用同一个 future，避免重复请求。
+  Future<AudioExtras>? _extrasFuture;
+
+  /// 用户是否已经手动选过音色（音色面板 / 真人版本切换）。
+  /// 自动采用偏好音色只在 false 时生效，绝不覆盖用户的明确选择。
+  bool _toneUserSelected = false;
+
   // A selected version's family is known before its decorations arrive.
   bool? _versionHasFixedTone;
   SubtitleTrack _subtitles = SubtitleTrack.empty;
@@ -135,6 +155,7 @@ class _AudioPlaybackController extends ChangeNotifier
 
   /// 睡眠定时选的是「听完本章」而不是分钟档（官方 `cip`）。
   bool _sleepAtChapterEnd = false;
+
 
   /// 跳过片头/片尾（按书，打开章节时读入）。
   AudioSkipPoints _skipPoints = AudioSkipPoints.none;
@@ -230,15 +251,22 @@ class _AudioPlaybackController extends ChangeNotifier
   }
 
   /// Resolves the listening-page decorations. See [AudioExtras].
-  Future<AudioExtras> _loadExtras(ValueChanged<AudioToneSet>? onTones) {
+  Future<AudioExtras> _loadExtras(ValueChanged<AudioToneSet>? onTones) =>
+      _loadExtrasFor(_bookId, onTones: onTones);
+
+  /// 同上，但指定书名：补齐主播目录时要读**另一本**书（关联原著）的音色表。
+  Future<AudioExtras> _loadExtrasFor(
+    String bookId, {
+    ValueChanged<AudioToneSet>? onTones,
+  }) {
     final loader = request.extrasLoader;
-    if (loader != null) return loader(_bookId);
+    if (loader != null) return loader(bookId);
     if (request.sourceLoader != null ||
         request.voicesLoader != null ||
         request.playerFactory != null) {
       return Future.value(const AudioExtras());
     }
-    return _defaultAudioExtras(_bookId, onTones: onTones);
+    return _defaultAudioExtras(bookId, onTones: onTones);
   }
 
   /// Resolves 边听边读 subtitles. A book without generated speech text answers
@@ -398,8 +426,8 @@ class _AudioPlaybackController extends ChangeNotifier
         fallback: _index,
       );
       _bindChapterOrder();
-      await _openChapter(
-        _index,
+      // 本地定制：开章前先按偏好定音色（详情页 / 阅读页 / 胶囊入口）。
+      await _startFirstChapter(
         restoreHistory:
             request.resumeSession &&
             request.startPosition == null &&
@@ -413,6 +441,158 @@ class _AudioPlaybackController extends ChangeNotifier
       );
     } catch (error) {
       if (!_closed) _fail(error, _generation);
+    }
+  }
+
+  /// 起播入口：先按偏好定音色（必要时切到真人讲书版本），再开第一章。
+  ///
+  /// 必须在 [_openChapter] 之前做完：`_openChapter` 在自己 await `_settingsReady`
+  /// 之前就已经把 `_index` 落库并从 `_chapters[index]` 取摘录了，进去再换书会
+  /// 用到旧章节表。上游 [_startOrdered] 定好章节顺序后把开章交给这里。
+  Future<void> _startFirstChapter({
+    required bool restoreHistory,
+    required bool autoplay,
+    Duration? position,
+    ({int? paraIndex, int ordinal})? paragraph,
+    double? fraction,
+    AudioSource? resolvedSource,
+  }) async {
+    await _settingsReady;
+    if (_closed || _chapters.isEmpty) return;
+    // 报名了「默认按偏好选音色」的入口（详情页 / 阅读页 / 胶囊点听书）：
+    // **先定音色，再起播** —— 用户要的是 1.0.133 的行为，不要「先按默认
+    // TTS 播几秒再切」。只有 adoptPreferredTone 为真才会等 /tones，而上游
+    // p09 回归（慢响应不得延迟首播，用例全是默认 false 的 AudioPage）以及
+    // audio_real_alignment 的 21 个布局用例都因此不受影响。
+    if (request.adoptPreferredTone) {
+      await _adoptPreferredToneBeforeStart();
+      if (_closed || _chapters.isEmpty) return;
+    }
+    await _openChapter(
+      _index,
+      restoreHistory: restoreHistory,
+      autoplay: autoplay,
+      position: position,
+      paragraph: paragraph,
+      fraction: fraction,
+      resolvedSource: resolvedSource,
+    );
+  }
+
+  /// 起播前的音色决策：有界等待 /tones（详情页预热过就是内存命中，不耗时）。
+  ///
+  /// 2.5 秒还拿不到就按默认音色起播，并交给 [_lateAdoptPreferredTone] 在后台
+  /// 补选 —— 有界等待是硬约束：装饰接口挂住不能把听书卡死。
+  ///
+  /// `_toneId != '0'` 说明 [_prepareSettings] 已经用过历史或外部指定的音色，
+  /// 这种情况一律不动，尊重用户上次的选择。
+  Future<void> _adoptPreferredToneBeforeStart() async {
+    if (_closed || _toneId != '0') return;
+    final future = _extrasFuture ?? _loadExtrasSafely();
+    AudioExtras loaded;
+    try {
+      loaded = await future.timeout(const Duration(milliseconds: 2500));
+    } catch (_) {
+      // 超时：先按默认音色起播，等 /tones 回来再补选。
+      unawaited(_lateAdoptPreferredTone());
+      return;
+    }
+    if (_closed) return;
+    await _applyPreferredTone(loaded);
+  }
+
+  /// 把偏好音色落地：真人讲书换书版本，多角色换 tone_id。
+  ///
+  /// [reopenChapter] 只在起播之后调用时为真：播放器已经起来了，换音色必须
+  /// 重开本章才生效。起播前调用不用重开——[_startFirstChapter] 自己会开章。
+  Future<void> _applyPreferredTone(
+    AudioExtras loaded, {
+    bool reopenChapter = false,
+  }) async {
+    if (_closed || _toneId != '0') return;
+    // 用户在设置里显式选了具体默认音色（#767 的 DefaultVoicePreference）：
+    // 尊重用户选择，不自动切真人讲书。
+    if (!AudioPreferences.instance.defaultVoice.value.isAutomatic) return;
+    final byId = <String, AudioVoice>{
+      for (final voice in _voices) voice.id: voice,
+    };
+    _mergeToneVoices(loaded, byId);
+    // 音色表换书后可能只报当前主播一条，补记完整目录（见 _narratorCatalog）。
+    _rememberNarrators(loaded.tones.narratorTones);
+    _update(() {
+      _extras = loaded;
+      _voices = List.unmodifiable(byId.values);
+    });
+    final tones = loaded.tones;
+    // 有声书（genre_type == 1）本身就是一条固定录音，`tone_id=0` 就是作品
+    // 自带音频，不需要再挑。
+    if (tones.hasFixedTone) return;
+    final preferred = tones.preferred;
+    if (preferred == null) return;
+    if (tones.narratorTones.any((tone) => tone.id == preferred.id)) {
+      await _adoptNarratorVersion(preferred);
+    } else if (_toneId != preferred.id) {
+      _update(() => _toneId = preferred.id);
+      if (reopenChapter && _chapters.isNotEmpty) {
+        unawaited(
+          _openChapter(_index, toneId: preferred.id, autoplay: _wantPlay),
+        );
+      }
+    }
+  }
+
+  /// /tones 还没回来时的后台补选：等它到达，若用户还没实质开始听就切过去。
+  ///
+  /// 这里是唯一会等待 /tones 的地方，且**不在起播路径上**——首播早已用默认
+  /// 音色开始（p09 回归：慢响应不得延迟首播）。
+  Future<void> _lateAdoptPreferredTone() async {
+    if (!request.adoptPreferredTone) return;
+    final future = _extrasFuture;
+    if (future == null) return;
+    AudioExtras loaded;
+    try {
+      loaded = await future.timeout(const Duration(seconds: 10));
+    } catch (_) {
+      return;
+    }
+    // 给用户一点时间：如果他在这期间自己点了音色，就不再介入。
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    if (_closed || _toneId != '0' || _toneUserSelected) return;
+    // 已经听了一段就不再打断，避免中途换书跳到别处。
+    if (_position.value > const Duration(seconds: 20)) return;
+    await _applyPreferredTone(loaded, reopenChapter: true);
+  }
+
+  /// 把播放上下文切到真人讲书版本。
+  ///
+  /// 真人讲书的 `abook_id` 是**另一本书**：playinfo 收到 tone_id=abook_id 会
+  /// 回 NO_THIS_TONE，必须用 `book_id = abook_id` + 该书的章节才能播（同
+  /// `_switchBookVersion`）。此处在起播前调用，播放器还没建，不需要释放；
+  /// 任何一步失败都保持原书按默认音色播。
+  Future<void> _adoptNarratorVersion(AudioTone tone) async {
+    final targetId = tone.id.trim();
+    if (targetId.isEmpty || targetId == _bookId) return;
+    try {
+      final chapters = await (request.directoryLoader ?? _defaultDirectory)(
+        targetId,
+      ).timeout(const Duration(seconds: 5));
+      if (_closed || chapters.isEmpty) return;
+      final start = _chapters.isEmpty ? 0 : _narratorChapterIndex(chapters);
+      _update(() {
+        _bookId = targetId;
+        _chapters = List<Chapter>.unmodifiable(chapters);
+        _index = start.clamp(0, chapters.length - 1);
+        _toneId = '0';
+        _extras = const AudioExtras();
+        _excerpt = '';
+        _position.value = Duration.zero;
+        _duration = Duration.zero;
+      });
+      unawaited(_publishExtras(_loadExtrasSafely()));
+      // 跳过片头/片尾是按书存的，换成本书后要重新读一次。
+      unawaited(AudioPreferences.instance.ensureSkipPoints(targetId));
+    } catch (_) {
+      // 切不过去就以当前书 + 默认音色播，不能因为自动选择让听书起不来。
     }
   }
 
@@ -478,6 +658,7 @@ class _AudioPlaybackController extends ChangeNotifier
         ),
       );
     });
+    _extrasFuture = extras;
     AudioExtras? readyExtras;
     unawaited(extras.then((value) => readyExtras = value));
     final saved = await history;
@@ -530,6 +711,9 @@ class _AudioPlaybackController extends ChangeNotifier
       resolved = readyExtras;
       _mergeToneVoices(resolved!, byId);
     }
+    // 全局上次倍速存在 SharedPreferences 里；load 是幂等的，确保起播时能读到。
+    await AudioPreferences.instance.load();
+    if (_closed || generation != _settingsGeneration) return;
     _update(() {
       final selectedExtras = resolved;
       if (selectedExtras != null) {
@@ -549,6 +733,8 @@ class _AudioPlaybackController extends ChangeNotifier
           _toneId = _requestedToneId = initialTone;
           _automaticTone = initialTone == '0';
         }
+        // 倍速：上游方案（设置里手动固定的「默认倍速」+ 按书记忆 + 路由指定）
+        // 已覆盖本 fork 原「全局沿用上次值」的场景，不再额外维护 lastRate。
         if (savedRate is num && isSupportedRate(savedRate.toDouble())) {
           _rate = savedRate.toDouble();
         }
@@ -690,6 +876,8 @@ class _AudioPlaybackController extends ChangeNotifier
       for (final voice in _voices) voice.id: voice,
     };
     _mergeToneVoices(loaded, byId);
+    // 音色表换书后可能只报当前主播一条，补记完整目录（见 _narratorCatalog）。
+    _rememberNarrators(loaded.tones.narratorTones);
     _update(() {
       _versionHasFixedTone ??= loaded.tones.hasFixedTone;
       _workId ??= loaded.tones.relatedNovel?.id;
@@ -699,6 +887,11 @@ class _AudioPlaybackController extends ChangeNotifier
     if (!listEquals(previous, _preferredToneIds)) {
       _discardNextAudio();
       _syncListenClock();
+    }
+    // 听的是某个主播版本时，顺手把同一部作品的其他主播版本补进目录，
+    // 用户点「声音设置」时不用再等一次网络（真正打开面板时还会再兜一次）。
+    if (_hasFixedTone && _narratorTones.length <= 1) {
+      unawaited(ensureNarratorCatalog());
     }
   }
 
@@ -1113,6 +1306,7 @@ class _AudioPlaybackController extends ChangeNotifier
     if (_closed || index < 0 || index >= _chapters.length) return;
     final chapterId = _chapters[index].itemId;
     _resetTrackRecovery(this);
+
     final generation = ++_generation;
     _automaticAdvanceGeneration = automaticAdvance ? generation : null;
     _cancelTrackRequests();
@@ -2099,6 +2293,7 @@ class _AudioPlaybackController extends ChangeNotifier
   }
 
   Future<void> _setRate(double rate) async {
+    if (!isSupportedRate(rate)) return;
     final player = _player;
     if (!_ready || player == null) return;
     final generation = _generation;
@@ -2148,7 +2343,62 @@ class _AudioPlaybackController extends ChangeNotifier
     return id.isEmpty || id == _bookId ? null : id;
   }
 
-  List<AudioTone> get _narratorTones => _extras.tones.narratorTones;
+  /// 真人讲书的可选版本：完整目录 + 当前书自己报的那几条。
+  List<AudioTone> get _narratorTones =>
+      _mergeNarrators(_extras.tones.narratorTones);
+
+  /// 按 id 去重合并，目录顺序优先（面板里版本顺序保持稳定）。
+  List<AudioTone> _mergeNarrators(List<AudioTone> tones) {
+    if (_narratorCatalog.isEmpty) return tones;
+    final seen = <String>{};
+    final out = <AudioTone>[];
+    for (final tone in [..._narratorCatalog, ...tones]) {
+      final id = tone.id.trim();
+      if (id.isEmpty || !seen.add(id)) continue;
+      out.add(tone);
+    }
+    return List<AudioTone>.unmodifiable(out);
+  }
+
+  /// 记住一本书的真人讲书列表。
+  ///
+  /// 当前书本身就是某个主播版本时，`/tones` 只回它自己一条——这条**不能**
+  /// 覆盖更完整的目录，否则切一次版本就把其他主播弄丢了。
+  void _rememberNarrators(List<AudioTone> tones, {String? bookId}) {
+    if (tones.isEmpty) return;
+    final owner = bookId ?? _bookId;
+    final onlySelf = tones.length == 1 && tones.single.id.trim() == owner;
+    if (onlySelf && _narratorCatalog.length > 1) return;
+    _narratorCatalog = List<AudioTone>.unmodifiable(tones);
+    _narratorCatalogBookId = owner;
+  }
+
+  /// 打开声音面板前补齐「同一部作品的其他主播版本」。
+  ///
+  /// 直接从有声书（不是从原著切过来）进听书时，眼前这本的 `/tones` 只报它
+  /// 自己；其他主播只出现在关联原著的 `/tones` 里，有 `relatedNovel` 就向它
+  /// 要一份。补不到就维持现状，绝不挡住面板。
+  Future<void> ensureNarratorCatalog() async {
+    if (_narratorCatalogLoading || _closed) return;
+    if (_narratorTones.length > 1) return;
+    final novel = _extras.tones.relatedNovel;
+    final id = novel?.id.trim() ?? '';
+    if (novel == null || id.isEmpty || id == _bookId) return;
+    if (id == _narratorCatalogBookId && _narratorCatalog.isNotEmpty) return;
+    _narratorCatalogLoading = true;
+    try {
+      final loaded = await _loadExtrasFor(
+        id,
+      ).timeout(const Duration(seconds: 6));
+      if (_closed) return;
+      _rememberNarrators(loaded.tones.narratorTones, bookId: id);
+      if (_narratorTones.length > 1) _update(() {});
+    } catch (_) {
+      // 补不到就当这部作品只有一个版本，面板照常打开。
+    } finally {
+      _narratorCatalogLoading = false;
+    }
+  }
 
   bool get _hasFixedTone => _versionHasFixedTone ?? _extras.tones.hasFixedTone;
 
@@ -2251,14 +2501,15 @@ class _AudioPlaybackController extends ChangeNotifier
     required String cover,
     required String toneId,
   }) async {
+    // 用户手动换版本 = 明确选择，起播后的自动采用让位（见 _lateAdoptPreferredTone）。
+    _toneUserSelected = true;
     await _selectSource(
       AudioSourceChoice(
         workId: _sourceWorkId,
         kind: _narratorTones.any((tone) => tone.id == targetId)
             ? AudioSourceKind.narrator
             : AudioSourceKind.intelligent,
-        bookId: targetId,
-        toneId: toneId,
+        bookId: targetId,        toneId: toneId,
         title: title,
         cover: cover,
       ),

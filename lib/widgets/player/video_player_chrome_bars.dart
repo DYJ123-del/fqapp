@@ -184,13 +184,26 @@ extension _VideoPlayerChromeBars on _VideoPlayerChromeState {
     );
   }
 
-  /// 追剧、点赞、分享移除后，右侧只保留已接入的评论入口。
+  /// 追剧、点赞、分享移除后，右侧保留已接入的评论入口；收藏（本地书架）
+  /// 压在评论钮正上方，同一列点一下就能收，不用开面板。
   Widget _rightBar(EdgeInsets insets) {
-    if (widget.onComments == null) return const SizedBox.shrink();
+    final showFavorite = widget.onToggleFavorite != null;
+    if (!showFavorite && widget.onComments == null) {
+      return const SizedBox.shrink();
+    }
     return Positioned(
       right: insets.right + 12,
       bottom: insets.bottom + 172,
-      child: _commentButton(),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (showFavorite) ...[
+            _favoriteButton(),
+            const SizedBox(height: 10),
+          ],
+          if (widget.onComments != null) _commentButton(),
+        ],
+      ),
     );
   }
 
@@ -270,6 +283,10 @@ extension _VideoPlayerChromeBars on _VideoPlayerChromeState {
         ),
         if (controls && !_hideFullscreenPill)
           LayoutId(id: _PortraitSlot.fullscreen, child: _fullscreenPill()),
+        // 收藏（本地书架）压在评论钮正上方：官方竖屏目录件里评论在最下沿，
+        // 收藏排在它上面同一列，点一下就能收，不用开面板。
+        if (controls && widget.onToggleFavorite != null)
+          LayoutId(id: _PortraitSlot.favorite, child: _favoriteButton()),
         if (controls && widget.onComments != null)
           LayoutId(id: _PortraitSlot.comments, child: _commentButton()),
       ],
@@ -505,6 +522,63 @@ extension _VideoPlayerChromeBars on _VideoPlayerChromeState {
       ),
     );
   }
+
+  /// 右栏收藏（官方第一项「追剧」的本地等价物）：未收藏是白色实心星，
+  /// 已收藏整体染成番茄金，点一下切换并给出提示。
+  Widget _favoriteButton() => Semantics(
+    button: true,
+    label: widget.favorited ? '取消收藏' : '收藏',
+    child: GestureDetector(
+      key: const ValueKey('player-favorite-button'),
+      onTap: widget.onToggleFavorite,
+      behavior: HitTestBehavior.opaque,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 46,
+              height: 46,
+              child: widget.favorited
+                  ? ColorFiltered(
+                      colorFilter: const ColorFilter.mode(
+                        Color(0xFFFFCE3D),
+                        BlendMode.srcIn,
+                      ),
+                      child: Image.asset(
+                        'assets/images/drama/rail_follow.webp',
+                        width: 46,
+                        height: 46,
+                        fit: BoxFit.contain,
+                      ),
+                    )
+                  : Image.asset(
+                      'assets/images/drama/rail_follow.webp',
+                      width: 46,
+                      height: 46,
+                      fit: BoxFit.contain,
+                    ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              widget.favorited ? '已收藏' : '收藏',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.1,
+                fontWeight: FontWeight.bold,
+                color: widget.favorited
+                    ? const Color(0xFFFFCE3D)
+                    : const Color(0xCCFFFFFF),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 
   /// 原著书卡（官方截图第二十二轮）：深色圆角条，白色小方徽 + 深色书本
   /// 图标 + 「原著《书名》」14sp bold 白 + 8×16dp 右箭头（`info_arrow`），
@@ -1214,7 +1288,7 @@ class _LegacyRatePainter extends CustomPainter {
   bool shouldRepaint(_LegacyRatePainter oldDelegate) => false;
 }
 
-enum _PortraitSlot { information, fullscreen, comments }
+enum _PortraitSlot { information, fullscreen, favorite, comments }
 
 class _PortraitControlsLayout extends MultiChildLayoutDelegate {
   _PortraitControlsLayout({required this.insets, required this.videoBottom});
@@ -1243,11 +1317,18 @@ class _PortraitControlsLayout extends MultiChildLayoutDelegate {
     // 两个 slot 各自独立判断，缺一个不能把另一个也丢掉。
     final hasPill = hasChild(_PortraitSlot.fullscreen);
     final hasComments = hasChild(_PortraitSlot.comments);
-    if (!hasPill && !hasComments) return;
+    final hasFavorite = hasChild(_PortraitSlot.favorite);
+    if (!hasPill && !hasComments && !hasFavorite) return;
     final pill = hasPill
         ? layoutChild(
             _PortraitSlot.fullscreen,
             BoxConstraints(maxWidth: math.max(0.0, width - 144)),
+          )
+        : Size.zero;
+    final favorite = hasFavorite
+        ? layoutChild(
+            _PortraitSlot.favorite,
+            const BoxConstraints(maxWidth: 64),
           )
         : Size.zero;
     final comments = hasComments
@@ -1256,7 +1337,11 @@ class _PortraitControlsLayout extends MultiChildLayoutDelegate {
             const BoxConstraints(maxWidth: 64),
           )
         : Size.zero;
-    final actionHeight = math.max(pill.height, comments.height - 4);
+    // 收藏压在评论上方时整列一起给 maximumTop 让位，避免顶进信息区。
+    final actionHeight = math.max(
+      pill.height,
+      comments.height - 4 + (hasFavorite ? favorite.height + 8 : 0),
+    );
     final maximumTop = math.max(minimumTop, informationTop - actionHeight - 16);
     final top = math.min(math.max(videoBottom + 20, minimumTop), maximumTop);
     if (hasPill) {
@@ -1269,6 +1354,16 @@ class _PortraitControlsLayout extends MultiChildLayoutDelegate {
       positionChild(
         _PortraitSlot.comments,
         Offset(size.width - insets.right - 4 - comments.width, top - 4),
+      );
+    }
+    if (hasFavorite) {
+      final commentsTop = top - 4 + (hasComments ? 0 : 0);
+      positionChild(
+        _PortraitSlot.favorite,
+        Offset(
+          size.width - insets.right - 4 - favorite.width,
+          commentsTop - (hasComments ? comments.height + 8 : 0) - favorite.height,
+        ),
       );
     }
   }
