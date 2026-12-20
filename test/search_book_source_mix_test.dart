@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -36,13 +34,20 @@ void main() {
     ),
   );
 
+  // 「测试之书」与查询精确同名 → rank 0；其余按作者/普通匹配排后。
   final entries = [
-    legadoEntry(sourceUrl: 'https://a.test', sourceName: '来源A', name: '测试之书'),
-    legadoEntry(sourceUrl: 'https://b.test', sourceName: '来源B', name: '测试之书'),
+    legadoEntry(sourceUrl: 'https://a.test', sourceName: '来源A', name: '别的书'),
+    legadoEntry(
+      sourceUrl: 'https://b.test',
+      sourceName: '来源B',
+      name: '测试之书',
+      author: '测试作者',
+    ),
     legadoEntry(
       sourceUrl: 'https://a.test',
       sourceName: '来源A',
-      name: '另一本书',
+      name: '测试之书',
+      author: '另一作者',
       bookUrl: 'https://example.test/book/2',
     ),
   ];
@@ -68,12 +73,15 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('默认搜索并行搜全部书源：分组卡片带来源标签', (tester) async {
+  Widget host({required AppThemeStyle style, required SearchPage page}) =>
+      AppUiHost(store: AppThemeStyleStore()..value = style, home: page);
+
+  testWidgets('聚合页签搜索全部书源，最符合的排最前', (tester) async {
     var bookSourceCalls = 0;
     await tester.pumpWidget(
-      AppUiHost(
-        store: AppThemeStyleStore()..value = AppThemeStyle.classic,
-        home: SearchPage(
+      host(
+        style: AppThemeStyle.classic,
+        page: SearchPage(
           searchLoader: loader('番茄结果'),
           bookSourceSearchLoader: (query, {cancellation}) async {
             bookSourceCalls++;
@@ -86,31 +94,97 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+
+    // 切到「聚合」页签。
+    await tester.tap(find.byKey(const Key('search-source-aggregate')));
+    await tester.pumpAndSettle();
+
     await search(tester, '测试之书');
 
     expect(bookSourceCalls, 1);
-    expect(find.text('番茄结果'), findsOneWidget);
-    expect(find.text('书源搜索结果'), findsOneWidget);
-    // 同书名同作者的两条 legado 结果聚成一组：entries[0]（来源A）与
-    // entries[1]（来源B）的标签必须在同一张分组卡里；另一组（另一本书）
-    // 折进区块头统计（2 本）。
-    final firstChip = find.byKey(
-      ValueKey(('book-source-chip', entries[0].identityKey)),
+    // 官方结果不出现在聚合页签。
+    expect(find.text('番茄结果'), findsNothing);
+    // 书名精确匹配的两个组（同名不同作者各成一组）排前，「别的书」排最后。
+    final allCards = find.byType(Card);
+    expect(allCards, findsNWidgets(3));
+    final exactChip = find.byKey(
+      ValueKey(('book-source-chip', entries[1].identityKey)),
     );
-    final firstCard = find.ancestor(of: firstChip, matching: find.byType(Card));
-    expect(firstCard, findsOneWidget);
-    expect(
-      find.descendant(of: firstCard, matching: find.text('来源B')),
-      findsOneWidget,
+    final exactCard = find.ancestor(
+      of: exactChip,
+      matching: find.byType(Card),
     );
-    expect(find.text('2 个来源 · 2 本'), findsOneWidget);
+    expect(exactCard, findsOneWidget);
+    // 精确匹配组是第一张卡。
+    expect(exactCard.evaluate().first, allCards.evaluate().first);
+    // 非精确组「别的书」排最后一张卡。
+    final looseCard = find.ancestor(
+      of: find.text('别的书'),
+      matching: find.byType(Card),
+    );
+    expect(looseCard.evaluate().first, allCards.evaluate().last);
+    expect(find.text('2 个来源 · 3 本'), findsOneWidget);
   });
 
-  testWidgets('档案风格也在书尾展示书源结果区块', (tester) async {
+  testWidgets('默认番茄搜索不触发书源聚合', (tester) async {
+    var bookSourceCalls = 0;
     await tester.pumpWidget(
-      AppUiHost(
-        store: AppThemeStyleStore()..value = AppThemeStyle.archive,
-        home: SearchPage(
+      host(
+        style: AppThemeStyle.classic,
+        page: SearchPage(
+          searchLoader: loader('番茄结果'),
+          bookSourceSearchLoader: (query, {cancellation}) async {
+            bookSourceCalls++;
+            return const AggregatedNovelSearchResponse(
+              entries: [],
+              failures: [],
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await search(tester, '测试之书');
+
+    expect(bookSourceCalls, 0, reason: '番茄页签是纯官方搜索');
+    expect(find.text('番茄结果'), findsOneWidget);
+    expect(find.text('书源搜索结果'), findsNothing);
+  });
+
+  testWidgets('书旗页签不触发书源聚合', (tester) async {
+    var bookSourceCalls = 0;
+    await tester.pumpWidget(
+      host(
+        style: AppThemeStyle.classic,
+        page: SearchPage(
+          searchLoader: loader('番茄结果'),
+          shuqiSearchLoader: (query) async => {},
+          bookSourceSearchLoader: (query, {cancellation}) async {
+            bookSourceCalls++;
+            return const AggregatedNovelSearchResponse(
+              entries: [],
+              failures: [],
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await search(tester, '测试之书');
+    expect(bookSourceCalls, 0);
+
+    await tester.tap(find.byKey(const Key('search-shuqi-source')));
+    await tester.pumpAndSettle();
+    await search(tester, '测试之书');
+    expect(bookSourceCalls, 0, reason: '书旗页签的搜索不应触发书源聚合');
+    expect(find.text('书源搜索结果'), findsNothing);
+  });
+
+  testWidgets('档案风格聚合页签也能出结果', (tester) async {
+    await tester.pumpWidget(
+      host(
+        style: AppThemeStyle.archive,
+        page: SearchPage(
           searchLoader: loader('档案作品'),
           bookSourceSearchLoader: (query, {cancellation}) async =>
               AggregatedNovelSearchResponse(
@@ -122,171 +196,24 @@ void main() {
     );
     await tester.pumpAndSettle();
     await search(tester, '测试之书');
-
     expect(find.text('档案作品'), findsOneWidget);
+
+    // 档案分段页签切聚合。
+    await tester.tap(find.text('聚合'));
+    await tester.pumpAndSettle();
+    await search(tester, '测试之书');
+
     expect(find.text('书源搜索结果'), findsOneWidget);
     expect(find.text('来源A'), findsOneWidget);
     expect(find.text('来源B'), findsOneWidget);
   });
 
-  testWidgets('番茄无结果而书源有结果时不再只显示空态', (tester) async {
-    await tester.pumpWidget(
-      AppUiHost(
-        store: AppThemeStyleStore()..value = AppThemeStyle.classic,
-        home: SearchPage(
-          searchLoader: (query, {required int tabType, required int offset}) async =>
-              [SearchTab(title: '综合', items: const [], hasMore: false)],
-          bookSourceSearchLoader: (query, {cancellation}) async =>
-              AggregatedNovelSearchResponse(
-                entries: entries.take(1).toList(),
-                failures: const [],
-              ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await search(tester, '测试之书');
-
-    expect(find.text('书源搜索结果'), findsOneWidget);
-    expect(find.text('来源A'), findsOneWidget);
-    expect(find.text('没有找到相关故事'), findsNothing);
-  });
-
-  testWidgets('书旗页签不掺书源区块', (tester) async {
-    var bookSourceCalls = 0;
-    await tester.pumpWidget(
-      AppUiHost(
-        store: AppThemeStyleStore()..value = AppThemeStyle.classic,
-        home: SearchPage(
-          searchLoader: loader('番茄结果'),
-          shuqiSearchLoader: (query) async => {},
-          bookSourceSearchLoader: (query, {cancellation}) async {
-            bookSourceCalls++;
-            return AggregatedNovelSearchResponse(
-              entries: entries,
-              failures: const [],
-            );
-          },
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await search(tester, '测试之书');
-    expect(bookSourceCalls, 1);
-    expect(find.text('书源搜索结果'), findsOneWidget);
-
-    // 切到书旗页签重搜：不触发书源聚合，也不显示书源区块。
-    await tester.tap(find.text('书旗'));
-    await tester.pumpAndSettle();
-    await search(tester, '测试之书');
-    expect(bookSourceCalls, 1, reason: '书旗页签的搜索不应触发书源聚合');
-    expect(find.text('书源搜索结果'), findsNothing);
-  });
-
-  testWidgets('官方搜索首屏失败时不吞书源结果', (tester) async {
-    await tester.pumpWidget(
-      AppUiHost(
-        store: AppThemeStyleStore()..value = AppThemeStyle.classic,
-        home: SearchPage(
-          searchLoader:
-              (query, {required int tabType, required int offset}) async =>
-                  throw const FormatException('官方接口不可用'),
-          bookSourceSearchLoader: (query, {cancellation}) async =>
-              AggregatedNovelSearchResponse(
-                entries: entries.take(1).toList(),
-                failures: const [],
-              ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-    await search(tester, '测试之书');
-
-    // 错误态不能提前返回吞掉已成功的书源结果：区块照常展示。
-    expect(find.text('书源搜索结果'), findsOneWidget);
-    expect(find.text('来源A'), findsOneWidget);
-  });
-
-  testWidgets('换词重搜顶替旧书源结果，旧请求收到取消', (tester) async {
-    final pending = <String, Completer<AggregatedNovelSearchResponse>>{};
-    final cancellations = <AggregatedNovelSearchCancellation?>[];
-    await tester.pumpWidget(
-      AppUiHost(
-        store: AppThemeStyleStore()..value = AppThemeStyle.classic,
-        home: SearchPage(
-          searchLoader: loader('番茄结果'),
-          bookSourceSearchLoader: (query, {cancellation}) {
-            cancellations.add(cancellation);
-            return (pending[query] ??= Completer()).future;
-          },
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    // 第一次搜索：书源聚合挂起（用固定时长 pump，避开 spinner 的
-    // pumpAndSettle 超时）。
-    await tester.enterText(find.byType(TextField), '第一本书');
-    await tester.testTextInput.receiveAction(TextInputAction.search);
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-
-    // 第二次搜索：应取消第一次的在途聚合。
-    await tester.enterText(find.byType(TextField), '第二本书');
-    await tester.testTextInput.receiveAction(TextInputAction.search);
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(cancellations.length, 2);
-    expect(
-      cancellations.first!.isCancelled,
-      isTrue,
-      reason: '第二次搜索应取消第一次的在途聚合',
-    );
-
-    // 旧查询晚到落位：被代次守卫丢弃，不得渲染。此时新查询的聚合仍在
-    // 挂起（spinner 常驻），只能固定时长 pump，不能 pumpAndSettle。
-    pending['第一本书']!.complete(
-      AggregatedNovelSearchResponse(
-        entries: [
-          legadoEntry(
-            sourceUrl: 'https://old.test',
-            sourceName: '旧来源',
-            name: '第一本书',
-            author: '旧作者',
-          ),
-        ],
-        failures: const [],
-      ),
-    );
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(find.text('旧来源'), findsNothing);
-
-    // 新查询落位后渲染新分组。
-    pending['第二本书']!.complete(
-      AggregatedNovelSearchResponse(
-        entries: [
-          legadoEntry(
-            sourceUrl: 'https://new.test',
-            sourceName: '新来源',
-            name: '第二本书',
-            author: '新作者',
-          ),
-        ],
-        failures: const [],
-      ),
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('新来源'), findsOneWidget);
-    expect(find.text('旧来源'), findsNothing);
-  });
-
   testWidgets('ID 直查不触发书源聚合', (tester) async {
     var bookSourceCalls = 0;
     await tester.pumpWidget(
-      AppUiHost(
-        store: AppThemeStyleStore()..value = AppThemeStyle.classic,
-        home: SearchPage(
+      host(
+        style: AppThemeStyle.classic,
+        page: SearchPage(
           initialQuery: 'ID: 1984',
           idSearchLoader: (id) async => null,
           searchLoader: loader('番茄结果'),

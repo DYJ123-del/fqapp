@@ -4,7 +4,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../home/home_design.dart';
 
-/// 经典搜索来源的「番茄 | 书旗」两段切换。
+/// 经典搜索来源的三段切换取值：番茄（默认官方）| 书旗 | 聚合（全部书源）。
+enum ClassicSearchSource { fanqie, shuqi, aggregate }
+
+/// 经典搜索来源的「番茄 | 书旗 | 聚合」三段切换。
 ///
 /// 外框 30 高、内边距 2、圆角 15、[HomePalette.soft] 底；每段 26 高、
 /// 水平内边距 10、12.5sp。选中段浅色用 [HomePalette.surface]，深色用
@@ -15,16 +18,16 @@ class ClassicSearchSourceSwitch extends StatelessWidget {
   static const double trackHeight = 30;
   static const double segmentHeight = 26;
 
-  final bool shuqi;
+  final ClassicSearchSource value;
 
-  /// 点击区高度；传入范围条高度让两段都能在整条上点中。
+  /// 点击区高度；传入范围条高度让三段都能在整条上点中。
   final double tapHeight;
 
-  final ValueChanged<bool> onChanged;
+  final ValueChanged<ClassicSearchSource> onChanged;
 
   const ClassicSearchSourceSwitch({
     super.key,
-    required this.shuqi,
+    required this.value,
     required this.onChanged,
     this.tapHeight = defaultTapHeight,
   });
@@ -69,19 +72,28 @@ class ClassicSearchSourceSwitch extends StatelessWidget {
                   palette,
                   key: const Key('search-source-fanqie'),
                   label: '番茄',
-                  selected: !shuqi,
+                  selected: value == ClassicSearchSource.fanqie,
                   segmentHeight: segmentHeight,
                   segmentRadius: segmentRadius,
-                  onTap: () => onChanged(false),
+                  onTap: () => onChanged(ClassicSearchSource.fanqie),
                 ),
                 _segment(
                   palette,
                   key: const Key('search-shuqi-source'),
                   label: '书旗',
-                  selected: shuqi,
+                  selected: value == ClassicSearchSource.shuqi,
                   segmentHeight: segmentHeight,
                   segmentRadius: segmentRadius,
-                  onTap: () => onChanged(true),
+                  onTap: () => onChanged(ClassicSearchSource.shuqi),
+                ),
+                _segment(
+                  palette,
+                  key: const Key('search-source-aggregate'),
+                  label: '聚合',
+                  selected: value == ClassicSearchSource.aggregate,
+                  segmentHeight: segmentHeight,
+                  segmentRadius: segmentRadius,
+                  onTap: () => onChanged(ClassicSearchSource.aggregate),
                 ),
               ],
             ),

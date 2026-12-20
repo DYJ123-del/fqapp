@@ -20,9 +20,15 @@ class ClassicSearchScopeBar extends StatelessWidget {
 
   final List<String> categories;
   final int selectedIndex;
+
+  /// 非番茄来源（书旗/聚合）时频道签置灰并停止响应点击。
   final bool shuqi;
+
+  /// 三段来源切换的当前值；null 表示旧调用方仍在用 shuqi 布尔（书旗语义）。
+  final ClassicSearchSource? source;
   final ValueChanged<int> onSelectCategory;
-  final ValueChanged<bool> onSelectSource;
+  final ValueChanged<bool>? onSelectSource;
+  final ValueChanged<ClassicSearchSource>? onSelectOrigin;
 
   const ClassicSearchScopeBar({
     super.key,
@@ -30,7 +36,9 @@ class ClassicSearchScopeBar extends StatelessWidget {
     required this.selectedIndex,
     required this.shuqi,
     required this.onSelectCategory,
-    required this.onSelectSource,
+    this.onSelectSource,
+    this.onSelectOrigin,
+    this.source,
   });
 
   /// 范围条高度：44dp 起，随字体缩放长大，大字号不裁切。
@@ -69,9 +77,18 @@ class ClassicSearchScopeBar extends StatelessWidget {
                 end: homeGutter,
               ),
               child: ClassicSearchSourceSwitch(
-                shuqi: shuqi,
+                value: source ??
+                    (shuqi
+                        ? ClassicSearchSource.shuqi
+                        : ClassicSearchSource.fanqie),
                 tapHeight: height,
-                onChanged: onSelectSource,
+                onChanged: (choice) {
+                  if (onSelectOrigin != null) {
+                    onSelectOrigin!(choice);
+                    return;
+                  }
+                  onSelectSource?.call(choice == ClassicSearchSource.shuqi);
+                },
               ),
             ),
           ],
