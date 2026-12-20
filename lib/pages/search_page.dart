@@ -385,7 +385,25 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   BookSourceSearchLoader get _bookSourceSearch =>
-      widget.bookSourceSearchLoader ?? _bookSourceService.search;
+      widget.bookSourceSearchLoader ??
+      // 与联想词同一套离线约定：注入了 search/id/shuqi loader 的调用方
+      // 视为离线宿主（测试/预览），此时书源聚合落到 no-op，而不是拉起
+      // 真实服务（书旗 HTTP + 插件/Legado 目录 I/O 在测试环境永不清账，
+      // 区块头的 spinner 会让 pumpAndSettle 超时挂死）。
+      (_hasInjectedLoaders
+          ? _offlineBookSourceSearch
+          : _bookSourceService.search);
+
+  bool get _hasInjectedLoaders =>
+      widget.searchLoader != null ||
+      widget.idSearchLoader != null ||
+      widget.shuqiSearchLoader != null;
+
+  static Future<AggregatedNovelSearchResponse> _offlineBookSourceSearch(
+    String query, {
+    AggregatedNovelSearchCancellation? cancellation,
+  }) async =>
+      const AggregatedNovelSearchResponse(entries: [], failures: []);
 
   Future<void> _searchBookSources(String query) async {
     _bookSourceCancellation?.cancel();
@@ -994,8 +1012,17 @@ class _SearchPageState extends State<SearchPage> {
     _activeRequest?.cancel();
     if (shuqi) {
       // 在途书源聚合请求也一并停掉：书旗页签不展示其结果，别让它占着
-      // 聚合服务的并发名额跑完。
+      // 聚合服务的并发名额跑完。取消的落位守卫会直接 return，不会再清
+      // _bookSourceSearching，这里必须同步复位，否则切回番茄后区块头
+      // 永远停在「正在搜索全部书源…」的 spinner 上。
       _bookSourceCancellation?.cancel();
+      setState(() {
+        _bookSourceSearching = false;
+        _bookSourceEntries = const [];
+        _bookSourceFailures = const [];
+        _bookSourceGroups = const [];
+        _bookSourceSourceCount = 0;
+      });
     }
     ++_requestGeneration;
     if (_query.isEmpty) return;

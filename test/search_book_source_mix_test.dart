@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -203,5 +205,104 @@ void main() {
     // 错误态不能提前返回吞掉已成功的书源结果：区块照常展示。
     expect(find.text('书源搜索结果'), findsOneWidget);
     expect(find.text('来源A'), findsOneWidget);
+  });
+
+  testWidgets('换词重搜顶替旧书源结果，旧请求收到取消', (tester) async {
+    final pending = <String, Completer<AggregatedNovelSearchResponse>>{};
+    final cancellations = <AggregatedNovelSearchCancellation?>[];
+    await tester.pumpWidget(
+      AppUiHost(
+        store: AppThemeStyleStore()..value = AppThemeStyle.classic,
+        home: SearchPage(
+          searchLoader: loader('番茄结果'),
+          bookSourceSearchLoader: (query, {cancellation}) {
+            cancellations.add(cancellation);
+            return (pending[query] ??= Completer()).future;
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 第一次搜索：书源聚合挂起（用固定时长 pump，避开 spinner 的
+    // pumpAndSettle 超时）。
+    await tester.enterText(find.byType(TextField), '第一本书');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+
+    // 第二次搜索：应取消第一次的在途聚合。
+    await tester.enterText(find.byType(TextField), '第二本书');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(cancellations.length, 2);
+    expect(
+      cancellations.first!.isCancelled,
+      isTrue,
+      reason: '第二次搜索应取消第一次的在途聚合',
+    );
+
+    // 旧查询晚到落位：被代次守卫丢弃，不得渲染。此时新查询的聚合仍在
+    // 挂起（spinner 常驻），只能固定时长 pump，不能 pumpAndSettle。
+    pending['第一本书']!.complete(
+      AggregatedNovelSearchResponse(
+        entries: [
+          legadoEntry(
+            sourceUrl: 'https://old.test',
+            sourceName: '旧来源',
+            name: '第一本书',
+            author: '旧作者',
+          ),
+        ],
+        failures: const [],
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('旧来源'), findsNothing);
+
+    // 新查询落位后渲染新分组。
+    pending['第二本书']!.complete(
+      AggregatedNovelSearchResponse(
+        entries: [
+          legadoEntry(
+            sourceUrl: 'https://new.test',
+            sourceName: '新来源',
+            name: '第二本书',
+            author: '新作者',
+          ),
+        ],
+        failures: const [],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('新来源'), findsOneWidget);
+    expect(find.text('旧来源'), findsNothing);
+  });
+
+  testWidgets('ID 直查不触发书源聚合', (tester) async {
+    var bookSourceCalls = 0;
+    await tester.pumpWidget(
+      AppUiHost(
+        store: AppThemeStyleStore()..value = AppThemeStyle.classic,
+        home: SearchPage(
+          initialQuery: 'ID: 1984',
+          idSearchLoader: (id) async => null,
+          searchLoader: loader('番茄结果'),
+          bookSourceSearchLoader: (query, {cancellation}) async {
+            bookSourceCalls++;
+            return const AggregatedNovelSearchResponse(
+              entries: [],
+              failures: [],
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(bookSourceCalls, 0, reason: 'ID 直查是限定搜索，不应触发书源聚合');
+    expect(find.text('书源搜索结果'), findsNothing);
   });
 }
