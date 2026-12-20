@@ -201,8 +201,19 @@ flutter {
 // Core binaries are pinned to the App version and copied byte-for-byte from
 // prebuilt/core. C crypto/tempo libraries are still built from native/.
 val coreDirectory = rootProject.file("../prebuilt/core")
-val coreVersion = rootProject.file("../pubspec.yaml").readLines()
+val pubspecVersion = rootProject.file("../pubspec.yaml").readLines()
     .single { it.startsWith("version:") }.substringAfter(':').trim()
+// 本 fork 版本号独立递增、不随上游 core 走：pubspec 版本没有对应二进制时，
+// 用 prebuilt/core 里实际存在的那份（上游每个 ABI 只放一个文件）。
+val coreVersion = if (coreDirectory.resolve("fqapi_core-$pubspecVersion-android-arm64.so").exists()) {
+    pubspecVersion
+} else {
+    coreDirectory.listFiles()!!
+        .map { it.name }
+        .single { it.endsWith("-android-arm64.so") }
+        .removePrefix("fqapi_core-")
+        .removeSuffix("-android-arm64.so")
+}
 val coreArtifacts = listOf(
     "arm64-v8a" to "fqapi_core-$coreVersion-android-arm64.so",
     "armeabi-v7a" to "fqapi_core-$coreVersion-android-armv7.so",
