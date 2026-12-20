@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/media_item.dart';
 import '../models/media_id.dart';
 import '../models/search_discovery.dart';
+import '../services/aggregated_novel_search.dart';
 import '../services/api_client.dart';
 import '../services/drama_feature_preferences.dart';
 import '../services/app_theme_style.dart';
@@ -38,8 +39,11 @@ import '../widgets/theme_backdrop.dart';
 import '../widgets/wenku/wenku_ui.dart';
 import 'author_page.dart';
 import 'detail_page.dart';
+import 'legado_book_pages.dart';
+import 'plugin_novel_pages.dart';
 import 'plugin_source_pages.dart';
 import 'search_shuqi.dart';
+import 'shuqi_detail_page.dart';
 
 typedef SearchPageLoader =
     Future<List<SearchTab>> Function(
@@ -57,6 +61,13 @@ typedef SearchSuggestLoader =
 
 /// The hot search board.
 typedef HotSearchLoader = Future<HotSearch> Function();
+
+/// 书源聚合搜索：返回跨来源候选与失败列表，可携带取消句柄。
+typedef BookSourceSearchLoader =
+    Future<AggregatedNovelSearchResponse> Function(
+      String query, {
+      AggregatedNovelSearchCancellation? cancellation,
+    });
 
 /// fqapp opens search as a route rather than upstream's in-shell overlay. The
 /// route keeps upstream's 420ms `ArchivePlaneTransition` (diagonal incoming
@@ -193,6 +204,11 @@ class SearchPage extends StatefulWidget {
   /// 书旗搜索。留空走后端；注入后视为离线，与 [searchLoader] 同一约定。
   final ShuqiSearchLoader? shuqiSearchLoader;
 
+  /// 书源聚合搜索（书旗 + Legado 书源 + 插件书源）。默认搜索时与番茄官方
+  /// 搜索并行执行，结果作为「书源结果」区块附在官方结果下方，一次搜索
+  /// 覆盖全部来源。留空走内置 [AggregatedNovelSearchService]。
+  final BookSourceSearchLoader? bookSourceSearchLoader;
+
   const SearchPage({
     super.key,
     this.initialQuery,
@@ -204,6 +220,7 @@ class SearchPage extends StatefulWidget {
     this.suggestLoader,
     this.hotSearchLoader,
     this.shuqiSearchLoader,
+    this.bookSourceSearchLoader,
     this.initialCategory = SearchCategory.general,
   });
 
@@ -308,6 +325,157 @@ class _SearchPageState extends State<SearchPage> {
   int _focusRestoreGeneration = 0;
   bool _searchFocusWasActive = false;
   TextEditingValue? _pendingFocusValue;
+
+  /// 书源聚合搜索（书旗 + Legado + 插件）与番茄官方搜索并行：
+  /// 结果属于 [_bookSourceQuery] 那次查询，代次防串台。
+  final AggregatedNovelSearchService _bookSourceService =
+      AggregatedNovelSearchService();
+  AggregatedNovelSearchCancellation? _bookSourceCancellation;
+  int _bookSourceGeneration = 0;
+  String _bookSourceQuery = '';
+  List<AggregatedNovelSearchEntry> _bookSourceEntries = const [];
+  List<AggregatedNovelSearchFailure> _bookSourceFailures = const [];
+  bool _bookSourceSearching = false;
+
+  /// [_bookSourceEntries] 的分组结果，在结果落位时预计算，itemBuilder 只读。
+  /// 分组是 O(n)，不能放进 getter 让每行 build 重算。
+  List<AggregatedNovelSearchCandidateGroup> _bookSourceGroups = const [];
+
+  /// 有结果命中的来源数（区块头统计），随结果落位预计算。
+  int _bookSourceSourceCount = 0;
+
+  void _replaceBookSourceState({
+    required List<AggregatedNovelSearchEntry> entries,
+    required List<AggregatedNovelSearchFailure> failures,
+    required bool searching,
+    String? query,
+  }) {
+    setState(() {
+      if (query != null) _bookSourceQuery = query;
+      _bookSourceEntries = entries;
+      _bookSourceFailures = failures;
+      _bookSourceSearching = searching;
+      _bookSourceGroups = entries.isEmpty
+          ? const []
+          : groupNovelSearchCandidates(entries);
+      _bookSourceSourceCount = entries
+          .map((entry) => entry.sourceId)
+          .toSet()
+          .length;
+    });
+  }
+
+  /// 混合搜索区块只在「番茄默认来源 + 关键词搜索 + 结果属于当前查询」时展示。
+  /// ID 直查（_idQuery != null）是明确限定的搜索，同串关键词的遗留书源
+  /// 结果不能混进来。
+  bool get _showBookSourceSection =>
+      !_shuqiSource &&
+      usingDefaultBookSource &&
+      _idQuery == null &&
+      _query.isNotEmpty &&
+      _bookSourceQuery == _query &&
+      (_bookSourceSearching ||
+          _bookSourceEntries.isNotEmpty ||
+          _bookSourceFailures.isNotEmpty);
+
+  /// 组数（含区块头）。分派到档案风格的 trailing 区。
+  int get _bookSourceSectionCount {
+    if (!_showBookSourceSection) return 0;
+    return 1 /*header*/ + _bookSourceGroups.length;
+  }
+
+  BookSourceSearchLoader get _bookSourceSearch =>
+      widget.bookSourceSearchLoader ?? _bookSourceService.search;
+
+  Future<void> _searchBookSources(String query) async {
+    _bookSourceCancellation?.cancel();
+    final cancellation = AggregatedNovelSearchCancellation();
+    _bookSourceCancellation = cancellation;
+    final generation = ++_bookSourceGeneration;
+    _replaceBookSourceState(
+      entries: const [],
+      failures: const [],
+      searching: true,
+      query: query,
+    );
+    try {
+      final response = await _bookSourceSearch(
+        query,
+        cancellation: cancellation,
+      );
+      if (!mounted ||
+          cancellation.isCancelled ||
+          generation != _bookSourceGeneration) {
+        return;
+      }
+      _replaceBookSourceState(
+        entries: response.entries,
+        failures: response.failures,
+        searching: false,
+      );
+    } catch (error) {
+      if (!mounted ||
+          cancellation.isCancelled ||
+          generation != _bookSourceGeneration) {
+        return;
+      }
+      _replaceBookSourceState(
+        entries: const [],
+        failures: [
+          AggregatedNovelSearchFailure(
+            sourceLabel: '书源搜索',
+            message: userFacingError(error),
+          ),
+        ],
+        searching: false,
+      );
+    }
+  }
+
+  /// 打开一个书源候选：与聚合搜索页同一路由（legado 详情 / 书旗详情 /
+  /// 插件详情）。
+  void _openBookSourceEntry(AggregatedNovelSearchEntry entry) {
+    switch (entry.kind) {
+      case AggregatedNovelSourceKind.officialPlugin:
+      case AggregatedNovelSourceKind.thirdPartyPlugin:
+        Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) => PluginNovelDetailPage(
+              plugin: entry.plugin!,
+              bookId: entry.pluginBook!.bookId,
+              initialTitle: entry.pluginBook!.title,
+              initialItem: entry.pluginBook,
+            ),
+          ),
+        );
+        break;
+      case AggregatedNovelSourceKind.shuqi:
+        final item = entry.mediaItem!;
+        Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) => ShuqiDetailPage(
+              bookId: item.id,
+              initialTitle: item.title,
+              initialCover: item.cover,
+            ),
+          ),
+        );
+        break;
+      case AggregatedNovelSourceKind.legado:
+        Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) => LegadoBookDetailPage(
+              source: entry.legadoSource!,
+              book: entry.legadoBook!,
+            ),
+          ),
+        );
+        break;
+    }
+  }
 
   SearchHistoryRepository get _historyStore =>
       widget.historyStore ?? SearchHistoryStore.instance;
@@ -796,6 +964,11 @@ class _SearchPageState extends State<SearchPage> {
       await _searchShuqi(query, _requestGeneration);
       return;
     }
+    // 混合搜索：番茄默认来源下的关键词搜索，并行搜全部书源（书旗 +
+    // Legado 书源 + 插件书源）。ID 直查与书旗页签是明确限定的搜索，不掺入。
+    if (_idQuery == null && usingDefaultBookSource) {
+      unawaited(_searchBookSources(query));
+    }
     await _loadTab(_tabIndex);
   }
 
@@ -819,6 +992,11 @@ class _SearchPageState extends State<SearchPage> {
     // 未提交的联想词请求属于番茄，切来源后不该再回来。
     _suggestDebounce?.cancel();
     _activeRequest?.cancel();
+    if (shuqi) {
+      // 在途书源聚合请求也一并停掉：书旗页签不展示其结果，别让它占着
+      // 聚合服务的并发名额跑完。
+      _bookSourceCancellation?.cancel();
+    }
     ++_requestGeneration;
     if (_query.isEmpty) return;
     unawaited(
@@ -1135,6 +1313,7 @@ class _SearchPageState extends State<SearchPage> {
     ++_requestGeneration;
     ++_suggestGeneration;
     _activeRequest?.cancel();
+    _bookSourceCancellation?.cancel();
     _suggestDebounce?.cancel();
     _scrollController.dispose();
     _searchFocus.dispose();
@@ -1355,7 +1534,7 @@ class _SearchPageState extends State<SearchPage> {
       // Upstream SearchSkeleton carries its own safe-top + 76 inset.
       return const SearchSkeleton();
     }
-    if (!feed.initialized && feed.error != null) {
+    if (!feed.initialized && feed.error != null && !_showBookSourceSection) {
       return _notice(
         context,
         ContentNotice(
@@ -1368,7 +1547,7 @@ class _SearchPageState extends State<SearchPage> {
     }
     final authors = feed.authors;
     final items = feed.items.where(_matchesFilters).toList(growable: false);
-    if (items.isEmpty && authors.isEmpty) {
+    if (items.isEmpty && authors.isEmpty && !_showBookSourceSection) {
       final secondaryActive = _filtersEnabled && _filters.isActive;
       final ratingActive = _filtersEnabled && _minimumScore > 0;
       final filtered = secondaryActive || ratingActive;
@@ -1447,7 +1626,13 @@ class _SearchPageState extends State<SearchPage> {
     _SearchFeed feed,
     List<MediaItem> items,
     List<SearchAuthor> authors,
-  ) => BookCollectionView.builder(
+  ) {
+    // 书源混合搜索区块放流尾（trailing 区不参与网格），官方结果在前、
+    // 区块在分页 footer 之前（与 classic 的 sliver 顺序一致）。
+    final bookSectionCount = _bookSourceSectionCount;
+    final bookSectionBase = authors.length + items.length + 1;
+    final itemCount = authors.length + items.length + 2 + bookSectionCount;
+    return BookCollectionView.builder(
     controller: _scrollController,
     key: PageStorageKey((
       'search-results',
@@ -1458,7 +1643,7 @@ class _SearchPageState extends State<SearchPage> {
       _listView,
     )),
     leadingCount: authors.length + 1,
-    trailingCount: 1,
+    trailingCount: 1 + bookSectionCount,
     grid: !_listView,
     physics: const AlwaysScrollableScrollPhysics(),
     padding: EdgeInsets.fromLTRB(
@@ -1469,7 +1654,7 @@ class _SearchPageState extends State<SearchPage> {
       // `InlineSearchResults`).
       MediaQuery.paddingOf(context).bottom + 24,
     ),
-    itemCount: authors.length + items.length + 2,
+    itemCount: itemCount,
     itemBuilder: (context, index) {
       if (index == 0) {
         return LoadedContentItem(
@@ -1490,8 +1675,28 @@ class _SearchPageState extends State<SearchPage> {
           ),
         );
       }
-      // ID lookups have no pages, so they get no end marker.
-      if (index == authors.length + items.length + 1) {
+      // 书源混合搜索区块：区块头 + 分组卡片，排在分页 footer 前。
+      if (bookSectionCount > 0 &&
+          index >= bookSectionBase &&
+          index < bookSectionBase + bookSectionCount) {
+        if (index == bookSectionBase) {
+          return Padding(
+            padding: const EdgeInsets.only(top: 20),
+            child: _bookSourceSectionHeader(context),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: _BookSourceGroupCard(
+            group: _bookSourceGroups[index - bookSectionBase - 1],
+            query: _query,
+            onOpen: _openBookSourceEntry,
+          ),
+        );
+      }
+      // 尾部 = 分页 footer。ID lookups have no pages, so they get no end
+      // marker.
+      if (index == itemCount - 1) {
         return _idQuery == null
             ? _footer(context, feed)
             : const SizedBox(height: 20);
@@ -1519,7 +1724,8 @@ class _SearchPageState extends State<SearchPage> {
         ),
       );
     },
-  );
+    );
+  }
 
   static const _statusLabels = <int, String>{
     -1: '状态不限',
@@ -2026,7 +2232,7 @@ class _SearchPageState extends State<SearchPage> {
         const Center(child: CircularProgressIndicator()),
       );
     }
-    if (!feed.initialized && feed.error != null) {
+    if (!feed.initialized && feed.error != null && !_showBookSourceSection) {
       return _classicResultsShell(
         context,
         Center(
@@ -2049,7 +2255,7 @@ class _SearchPageState extends State<SearchPage> {
     }
     final authors = feed.authors;
     final items = feed.items.where(_matchesFilters).toList(growable: false);
-    if (items.isEmpty && authors.isEmpty) {
+    if (items.isEmpty && authors.isEmpty && !_showBookSourceSection) {
       final secondaryActive = _filtersEnabled && _filters.isActive;
       final ratingActive = _filtersEnabled && _minimumScore > 0;
       return _classicResultsShell(
@@ -2190,6 +2396,36 @@ class _SearchPageState extends State<SearchPage> {
                         }, childCount: items.length),
                       ),
               ),
+            if (_showBookSourceSection) ...[
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(homeGutter, 20, homeGutter, 0),
+                sliver: SliverToBoxAdapter(
+                child: _bookSourceSectionHeader(context),
+              ),
+              ),
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  homeGutter,
+                  4,
+                  homeGutter,
+                  MediaQuery.paddingOf(context).bottom + 12,
+                ),
+                sliver: SliverList.builder(
+                  itemCount: _bookSourceGroups.length,
+                  itemBuilder: (context, index) {
+                    final group = _bookSourceGroups[index];
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: _BookSourceGroupCard(
+                        group: group,
+                        query: _query,
+                        onOpen: _openBookSourceEntry,
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
             if (_idQuery == null)
               SliverToBoxAdapter(
                 child: _classicPaginationFooter(context, feed),
@@ -2197,6 +2433,53 @@ class _SearchPageState extends State<SearchPage> {
           ],
         );
       },
+    );
+  }
+
+  /// 书源混合搜索区块头：来源数 / 成书数 / 搜索中指示，失败来源折一行提示。
+  Widget _bookSourceSectionHeader(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.textTheme.bodySmall?.copyWith(
+      color: theme.textTheme.bodySmall?.color,
+    );
+    final groups = _bookSourceGroups;
+    final subtitle = _bookSourceSearching
+        ? '正在搜索全部书源…'
+        : '$_bookSourceSourceCount 个来源 · ${groups.length} 本';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(Icons.hub_outlined, size: 18, color: theme.colorScheme.secondary),
+            const SizedBox(width: 6),
+            Text('书源搜索结果', style: theme.textTheme.titleSmall),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: muted,
+              ),
+            ),
+            if (_bookSourceSearching)
+              const SizedBox(
+                height: 14,
+                width: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+          ],
+        ),
+        if (_bookSourceFailures.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              '${_bookSourceFailures.length} 个来源未响应，已跳过',
+              style: muted,
+            ),
+          ),
+      ],
     );
   }
 
@@ -2355,4 +2638,72 @@ class _SearchFeed {
   bool hasMore = false;
   int nextOffset = 0;
   String? error;
+}
+
+/// 书源搜索分组卡片：同书名+作者的跨来源候选聚成一组，每个来源一枚可点
+/// 的来源标签，点标签直达该来源的详情页（与聚合搜索页同一套路由）。
+class _BookSourceGroupCard extends StatelessWidget {
+  const _BookSourceGroupCard({
+    required this.group,
+    required this.query,
+    required this.onOpen,
+  });
+
+  final AggregatedNovelSearchCandidateGroup group;
+  final String query;
+  final ValueChanged<AggregatedNovelSearchEntry> onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Card(
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              group.title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleMedium,
+            ),
+            if (group.author.isNotEmpty) ...[
+              const SizedBox(height: 2),
+              Text(
+                group.author,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall,
+              ),
+            ],
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final entry in group.candidates)
+                  ActionChip(
+                    key: ValueKey(('book-source-chip', entry.identityKey)),
+                    avatar: Icon(
+                      entry.isExactTitleMatch(query)
+                          ? Icons.check_circle
+                          : Icons.public,
+                      size: 14,
+                      color: theme.colorScheme.secondary,
+                    ),
+                    label: Text(
+                      entry.sourceLabel.isEmpty ? entry.sourceId : entry.sourceLabel,
+                    ),
+                    onPressed: () => onOpen(entry),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
